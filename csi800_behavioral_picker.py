@@ -1,238 +1,206 @@
-# -*- coding: utf-8 -*-
-"""
-中证800 行为金融学选股器 (零成本 / GitHub Actions 友好)
-逻辑来源: 《行为金融学交易策略与看盘方法学》
-选股方向 = 冷门 + 便宜 + 跌透 + 无爆雷 (即"别人犯的错", 非热门牛股)
-
-每日流程: 拉中证800成分 -> 取因子 -> 打分 -> 取前10 -> 推企业微信
-依赖: pip install akshare pandas requests
-Secrets 仅需: WECHAT_WEBHOOK_URL (必需), GEMINI_API_KEY (可选, 给前10补一句人话点评)
-"""
-
-import os
-import json
-import datetime
-import requests
+import akshare as ak
 import pandas as pd
+import requests
+import os
+import time
+import random
+from datetime import datetime
 
-# ============ 可调权重 (书第十章: 策略会衰减, 建议每季度回看微调) ============
-W_VALUE = 0.35          # 价值因子(PE/PB越低越好)
-W_REVERSAL = 0.30       # 长期反转(过去18月跌越多越好)
-W_COLD = 0.15           # 冷门度(换手率倍数越低越好)
-PE_HIGH_PUNISH = 0.20   # PE历史分位>0.8 扣分权重
-PLEDGE_PUNISH = 0.20    # 质押比例过高扣分权重
-TOP_N = 10              # 选出前几名
-LOOKBACK_TRADING_DAYS = 375   # ~18个月交易日(书: A股反转周期约1.5年)
-MIN_TURNOVER_AMT = 5e7  # 当日成交额下限(元): 低于此剔除, 免费数据+选中也难交易
-TIMEOUT = 60
+# ================= 配置区域 =================
+# 企业微信 Webhook 地址（从环境变量读取）
+WECHAT_WEBHOOK_URL = os.environ.get("WECHAT_WEBHOOK_URL")
 
-# 注: 换手率/PE等为盘后延迟数据, 故本脚本设计为盘后运行(北京时间18:00),
-#     与书"不适合高频短线"一致。
+# 策略权重（可根据你的偏好调整）
+W_VALUE = 40      # 价值因子权重（越便宜分越高）
+W_REVERSAL = 30   # 反转因子权重（跌得越狠分越高）
+W_COLD = 30       # 冷门因子权重（换手率越低分越高）
 
+# 运行参数
+TOP_N = 10        # 选出前几只
+SLEEP_MIN = 1     # 最小休眠时间(秒)
+SLEEP_MAX = 3     # 最大休眠时间(秒)
+RETRY_TIMES = 3   # 失败重试次数
 
-def get_csi800_cons():
-    """中证800(000906)成分股 (代码, 名称) 列表"""
-    import akshare as ak
-    df = ak.index_stock_cons_csindex(symbol="000906")
-    col = "成分券代码" if "成分券代码" in df.columns else df.columns[1]
-    namecol = "成分券名称" if "成分券名称" in df.columns else df.columns[2]
-    codes = df[[col, namecol]].dropna().values.tolist()
-    return [(str(c).zfill(6), n) for c, n in codes]
+# ================= 核心函数 =================
 
+def safe_sleep():
+    """随机休眠，防止被封IP"""
+    t = random.uniform(SLEEP_MIN, SLEEP_MAX)
+    time.sleep(t)
 
-def get_spot():
-    """全市场快照(最新价/换手率/PE/PB/成交额/名称) - 盘后取当日收盘值"""
-    import akshare as ak
-    df = ak.stock_zh_a_spot_em()
-    df = df.rename(columns=lambda c: str(c).strip())
-    return df
-
-
-def get_hist_return(codes):
-    """计算过去LOOKBACK交易日收益率(反转因子)。逐票取区间首尾收盘价。"""
-    import akshare as ak
-    res = {}
-    for c in codes:
-        try:
-            hist = ak.stock_zh_a_hist(symbol=c, period="daily", adjust="")
-            hist = hist.tail(LOOKBACK_TRADING_DAYS)
-            if len(hist) > 50:
-                res[c] = (hist["收盘"].iloc[-1] / hist["收盘"].iloc[0]) - 1
-            else:
-                res[c] = None
-        except Exception:
-            res[c] = None
-    return res
-
-
-def get_pledge_map():
-    """全市场股权质押比例(越高越危险) 接口: stock_gpzy_pledge_ratio_em"""
-    import akshare as ak
-    m = {}
+def get_index_constocks():
+    """获取中证800成分股列表"""
+    print("📥 正在获取中证800成分股列表...")
     try:
-        df = ak.stock_gpzy_pledge_ratio_em(date=datetime.date.today().strftime("%Y%m%d"))
-        for _, row in df.iterrows():
-            m[str(row["股票代码"]).zfill(6)] = float(row.get("质押比例", 0) or 0)
-    except Exception:
-        pass
-    return m
+        # 使用中证指数官网接口，比较稳定
+        df = ak.index_stock_cons_csindex(symbol="000906")
+        # 只保留代码和名称
+        stocks = df[['成分券代码', '成分券名称']].values.tolist()
+        print(f"✅ 成功获取 {len(stocks)} 只成分股")
+        return stocks
+    except Exception as e:
+        print(f"❌ 获取成分股失败: {e}")
+        return []
 
-
-def get_recent_lhb_codes():
-    """近5日龙虎榜代码集合(博傻/羊群惩罚)"""
-    import akshare as ak
-    s = set()
-    try:
-        for d in range(5):
-            day = (datetime.date.today() - datetime.timedelta(days=d)).strftime("%Y%m%d")
-            try:
-                df = ak.stock_lhb_detail_em(start_date=day, end_date=day)
-                s |= set(df["代码"].astype(str).str.zfill(6).tolist())
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return s
-
-
-def pct_rank_lower_better(s):
-    """百分位排名: 值越小 -> 分越高(0~1)"""
-    return s.rank(ascending=True, pct=True)
-
-
-def build_and_score():
-    cons = get_csi800_cons()
-    code_set = {c for c, _ in cons}
-
-    spot = get_spot()
-    spot["代码"] = spot["代码"].astype(str).str.zfill(6)
-    spot = spot[spot["代码"].isin(code_set)].copy()
-
-    # 硬剔除: ST / *ST
-    spot = spot[~spot["名称"].str.contains("ST", na=False)]
-
-    # 硬剔除: 成交额过低(无法交易)
-    if "成交额" in spot.columns:
-        spot = spot[spot["成交额"].astype(float) >= MIN_TURNOVER_AMT]
-
-    for c in ["市盈率-动态", "市净率", "换手率", "成交额"]:
-        if c in spot.columns:
-            spot[c] = pd.to_numeric(spot[c], errors="coerce")
-
-    # 剔除PE/PB缺失或非正异常值
-    spot = spot[(spot["市盈率-动态"] > 0) & (spot["市净率"] > 0)]
-
-    # 价值分(PE/PB越低越好)
-    pe_pct = pct_rank_lower_better(spot["市盈率-动态"])
-    pb_pct = pct_rank_lower_better(spot["市净率"])
-    spot["value_score"] = (pe_pct + pb_pct) / 2
-
-    # 反转分(过去18月跌越多越好)
-    ret_map = get_hist_return(spot["代码"].tolist())
-    spot["ret18"] = spot["代码"].map(ret_map)
-    spot = spot.dropna(subset=["ret18"])
-    spot["rev_score"] = pct_rank_lower_better(spot["ret18"])
-
-    # 冷门分(换手率越低越好)
-    if "换手率" in spot.columns:
-        spot["cold_score"] = pct_rank_lower_better(-spot["换手率"])
-    else:
-        spot["cold_score"] = 0.5
-
-    # 惩罚: PE高估(用全池PE分位近似)
-    pe_pctl = spot["市盈率-动态"].rank(pct=True)
-    spot["pe_punish"] = pe_pctl.clip(0.8, 1.0).apply(lambda v: (v - 0.8) / 0.2 * PE_HIGH_PUNISH)
-
-    # 惩罚: 质押比例高
-    pledge = get_pledge_map()
-    spot["pledge"] = spot["代码"].map(pledge).fillna(0)
-    spot["pl_punish"] = spot["pledge"].clip(0, 60).apply(lambda v: v / 60 * PLEDGE_PUNISH)
-
-    # 剔除: 近期龙虎榜(博傻/羊群高发, 按书"不接最后一棒")
-    lhb = get_recent_lhb_codes()
-    spot = spot[~spot["代码"].isin(lhb)]
-
-    # 合成综合分
-    spot["final_score"] = (
-        W_VALUE * spot["value_score"]
-        + W_REVERSAL * spot["rev_score"]
-        + W_COLD * spot["cold_score"]
-        - spot["pe_punish"]
-        - spot["pl_punish"]
-    )
-
-    top = spot.sort_values("final_score", ascending=False).head(TOP_N)
-    return top
-
-
-def gen_ai_comment(top, api_key):
-    """可选: 给前10各补一句人话点评(强调纪律提醒, 非买卖指令)"""
-    if not api_key:
-        return {r["代码"]: "" for _, r in top.iterrows()}
-    df_txt = chr(10).join(
-        "%s %s PE=%.1f PB=%.2f 过去18月=%.1f%% 换手=%.2f%% 质押=%.1f%%" % (
-            r["代码"], r["名称"], r["市盈率-动态"], r["市净率"],
-            r["ret18"] * 100, float(r.get("换手率", 0) or 0), float(r.get("pledge", 0) or 0))
-        for _, r in top.iterrows()
-    )
-    prompt = (
-        "你是行为金融学复盘助手。以下是按'冷门+便宜+跌透+无爆雷'选出的纠错观察池(非牛股, 非买卖指令)。"
-        "对每只给一句话点评, 必须强调这是纪律观察清单, 需结合长期与分散, 不得给明天涨跌预测。"
-        "列表:\n" + df_txt
-    )
-    try:
-        url = ("https://generativelanguage.googleapis.com/v1beta/models/"
-               "gemini-1.5-flash:generateContent?key=" + api_key)
-        resp = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=TIMEOUT)
-        txt = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+def get_stock_data(code):
+    """
+    获取单只股票的关键数据 (使用新浪接口，防封)
+    返回: dict(pe, pb, turnover, change_18m) 或 None
+    """
+    for attempt in range(RETRY_TIMES):
         try:
-            return json.loads(txt)
-        except Exception:
-            return {rr["代码"]: txt[:80] for _, rr in top.iterrows()}
-    except Exception:
-        return {rr["代码"]: "" for _, rr in top.iterrows()}
-
-
-def push_wechat(top, comments):
-    url = os.getenv("WECHAT_WEBHOOK_URL")
-    if not url:
-        print("未配置 WECHAT_WEBHOOK_URL, 仅打印结果")
-        print(top[["代码", "名称", "市盈率-动态", "市净率", "ret18", "final_score"]].to_string())
-        return
-    today = datetime.date.today().strftime("%Y-%m-%d")
-    lines = ["【中证800 行为金融学 纠错观察榜】" + today,
-             "本榜为'冷门+便宜+跌透+无爆雷'的纪律观察清单, 非牛股, 非买卖指令。", ""]
-    for i, (_, r) in enumerate(top.iterrows(), 1):
-        c = comments.get(r["代码"], "")
-        seg = "%d. %s(%s) 综合分%.3f" % (i, r["名称"], r["代码"], r["final_score"])
-        seg += "  PE%.1f PB%.2f 18月%.1f%% 质押%.1f%%" % (
-            r["市盈率-动态"], r["市净率"], r["ret18"] * 100, float(r.get("pledge", 0) or 0))
-        if c:
-            seg += "  AI: " + str(c)
-        lines.append(seg)
-    lines.append("")
-    lines.append("纪律提醒: 处置效应卖预期最差那只 | 不追涨停 | 上榜即警 | 策略会衰减需季度回看")
-
-    # 企业微信单条约4096字节上限, 按行切片发送(限流: 每分钟<=20条)
-    max_bytes = 3500
-    chunks, cur = [], ""
-    for ln in lines:
-        if len((cur + ln).encode("utf-8")) > max_bytes:
-            chunks.append(cur)
-            cur = ln + chr(10)
-        else:
-            cur += ln + chr(10)
-    if cur:
-        chunks.append(cur)
-    for ch in chunks:
-        try:
-            requests.post(url, json={"msgtype": "text", "text": {"content": ch}}, timeout=30)
+            # 1. 获取实时行情 (PE, PB, 换手率) - 新浪源
+            # 注意：新浪代码需要加前缀 sh 或 sz
+            prefix = "sh" if code.startswith('6') else "sz"
+            symbol = f"{prefix}{code}"
+            
+            # 获取实时快照
+            df_spot = ak.stock_zh_a_spot()
+            row = df_spot[df_spot['代码'] == symbol]
+            
+            if row.empty:
+                return None
+                
+            pe = float(row['市盈率'].values[0]) if pd.notna(row['市盈率'].values[0]) else 9999
+            pb = float(row['市净率'].values[0]) if pd.notna(row['市净率'].values[0]) else 9999
+            turnover = float(row['换手率'].values[0]) if pd.notna(row['换手率'].values[0]) else 0
+            
+            # 2. 获取历史行情 (计算18个月涨跌幅) - 新浪源
+            # 只取最近400天数据即可覆盖18个月
+            df_hist = ak.stock_zh_a_daily(symbol=symbol, adjust="qfq")
+            if len(df_hist) < 300: # 数据太少，可能是次新股
+                return None
+            
+            # 计算18个月(约380个交易日)前的价格
+            # 如果不足380天，就用最早的价格
+            past_idx = max(0, len(df_hist) - 380)
+            past_close = df_hist['close'].iloc[past_idx]
+            current_close = df_hist['close'].iloc[-1]
+            
+            change_18m = (current_close - past_close) / past_close * 100
+            
+            return {
+                'pe': pe,
+                'pb': pb,
+                'turnover': turnover,
+                'change_18m': change_18m
+            }
+            
         except Exception as e:
-            print("推送失败:", e)
+            if attempt < RETRY_TIMES - 1:
+                print(f"  ⚠️ {code} 获取失败(第{attempt+1}次)，重试中...")
+                time.sleep(5) # 重试前多等一会儿
+            else:
+                print(f"  ❌ {code} 获取彻底失败: {e}")
+                return None
+    
+    return None
 
+def calculate_score(data):
+    """
+    根据行为金融学策略打分
+    逻辑：便宜(低PE/PB) + 跌透(18月跌幅大) + 冷门(低换手)
+    """
+    score = 0
+    
+    # 1. 价值因子 (PE/PB 越低越好)
+    # 假设 PE < 20, PB < 2 为优秀
+    if 0 < data['pe'] < 20: score += W_VALUE * 0.6
+    elif 20 <= data['pe'] < 40: score += W_VALUE * 0.3
+    
+    if 0 < data['pb'] < 1.5: score += W_VALUE * 0.4
+    elif 1.5 <= data['pb'] < 3: score += W_VALUE * 0.2
+    
+    # 2. 反转因子 (过去18个月跌得越狠越好)
+    # 跌幅超过 30% 给满分，跌 10% 给半分
+    if data['change_18m'] < -30: score += W_REVERSAL
+    elif data['change_18m'] < -10: score += W_REVERSAL * 0.5
+    
+    # 3. 冷门因子 (换手率越低越好，避开热门)
+    # 换手率 < 1% 视为极度冷门
+    if data['turnover'] < 1.0: score += W_COLD
+    elif data['turnover'] < 3.0: score += W_COLD * 0.5
+    
+    return score
+
+def send_wechat_message(content):
+    """发送企业微信消息"""
+    if not WECHAT_WEBHOOK_URL:
+        print("⚠️ 未配置 WECHAT_WEBHOOK_URL，跳过推送")
+        return
+        
+    data = {
+        "msgtype": "text",
+        "text": {"content": content}
+    }
+    try:
+        requests.post(WECHAT_WEBHOOK_URL, json=data)
+        print("🚀 消息已推送到企业微信")
+    except Exception as e:
+        print(f"❌ 推送失败: {e}")
+
+# ================= 主程序 =================
+
+def main():
+    print(f"🚀 开始运行中证800行为金融学选股策略... 时间: {datetime.now()}")
+    
+    # 1. 获取股票池
+    stocks = get_index_constocks()
+    if not stocks:
+        send_wechat_message("❌ 选股失败：无法获取成分股列表")
+        return
+
+    results = []
+    total = len(stocks)
+    
+    # 2. 循环抓取数据 (慢速模式)
+    for i, (code, name) in enumerate(stocks):
+        print(f"[{i+1}/{total}] 正在分析: {code} {name} ...")
+        
+        # 获取数据
+        data = get_stock_data(code)
+        
+        if data:
+            score = calculate_score(data)
+            results.append({
+                'code': code,
+                'name': name,
+                'score': score,
+                'pe': data['pe'],
+                'change': data['change_18m']
+            })
+        
+        # 关键：每次循环都休眠，防止被封
+        safe_sleep()
+        
+        # 每处理50只打印一次进度，防止日志超时
+        if (i+1) % 50 == 0:
+            print(f"--- 已完成 {i+1} 只 ---")
+
+    # 3. 排序取前N
+    results.sort(key=lambda x: x['score'], reverse=True)
+    top_stocks = results[:TOP_N]
+    
+    # 4. 生成报告
+    report = f"📊 中证800 行为金融学选股报告\n"
+    report += f"📅 日期: {datetime.now().strftime('%Y-%m-%d')}\n"
+    report += f"--------------------------------\n"
+    
+    if not top_stocks:
+        report += "今日无符合条件的股票。"
+    else:
+        for idx, s in enumerate(top_stocks):
+            report += f"{idx+1}. {s['name']} ({s['code']})\n"
+            report += f"   得分: {s['score']:.1f} | PE: {s['pe']:.2f} | 18月涨跌: {s['change']:.2f}%\n"
+            
+    report += "--------------------------------\n"
+    report += "💡 策略逻辑: 寻找被市场冷落的低估值、超跌标的。\n"
+    report += "⚠️ 风险提示: 仅供复盘参考，不构成投资建议。"
+    
+    print("\n" + report)
+    
+    # 5. 推送
+    send_wechat_message(report)
 
 if __name__ == "__main__":
-    top = build_and_score()
-    comments = gen_ai_comment(top, os.getenv("GEMINI_API_KEY"))
-    push_wechat(top, comments)
-    print("完成, 选出:", top["代码"].tolist())
+    main()
