@@ -1,0 +1,20 @@
+name: 中证800 行为金融学选股
+on:
+  schedule:
+    - cron: '0 10 * * 1-5'   # UTC 10点 = 北京时间18:00(A股收盘后)
+  workflow_dispatch:          # 允许手动点 Run workflow
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 装依赖
+        run: pip install akshare pandas requests
+      - name: 跑选股
+        env:
+          WECHAT_WEBHOOK_URL: ${{ secrets.WECHAT_WEBHOOK_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python csi800_behavioral_picker.py
