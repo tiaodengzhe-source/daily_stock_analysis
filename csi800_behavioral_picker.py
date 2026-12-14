@@ -122,11 +122,13 @@ def get_csi800_constituents():
     return out
 
 def get_market_snapshot():
-    """一次性拉全市场快照(东财), 提供 PB/PE/换手率/总市值/流通市值/涨跌幅/最高最低。"""
+    """一次性拉全市场快照(东财), 提供 PB/PE/换手率/总市值/流通市值/涨跌幅/最高最低。
+    返回 (snap, has_quote)。has_quote=True 表示含最新价/高低, 可做停牌与一字板过滤。
+    取不到时返回 (None, True), 由调用方降级乐咕。"""
     print("[1/8] 获取全市场实时快照(东财)...")
     df = with_retry(ak.stock_zh_a_spot_em, "全市场快照")
-    if df is None:
-        return None
+    if df is None or len(df) == 0:
+        return None, True
     keep = {}
     colmap = {
         "代码": "code", "名称": "name", "最新价": "last",
@@ -139,12 +141,45 @@ def get_market_snapshot():
     snap = pd.DataFrame(keep)
     snap["code"] = snap["code"].astype(str).str.zfill(6)
     snap = snap.drop_duplicates("code").set_index("code")
-    print("      -> 快照覆盖 %d 只" % len(snap))
-    return snap
+    print("      -> 东财快照覆盖 %d 只" % len(snap))
+    return snap, True
+
+
+def get_snapshot_by_indicator(cons):
+    """东财快照被限流时的兜底: 逐只取乐咕(stock_a_indicator_lg)估值+市值。
+    乐咕为独立域名, 限流远比东财 push2 宽松。不含最新价/涨跌停(无法判停牌/一字板)。
+    换手率因子仍从新浪 daily 取, 不受影响。返回 (snap, False) 或 (None, False)。"""
+    print("[1/8] 东财快照失败, 降级乐咕逐只取估值(较慢但稳)...")
+    recs = []
+    total = len(cons)
+    for i, (code, name) in enumerate(cons):
+        df = with_retry(ak.stock_a_indicator_lg, "乐咕估值" + code, symbol=code)
+        if df is not None and len(df) > 0 and "pb" in df.columns:
+            r = df.iloc[-1]
+            pe = pd.to_numeric(r.get("pe_ttm"), errors="coerce")
+            if not np.isfinite(pe):
+                pe = pd.to_numeric(r.get("pe"), errors="coerce")
+            tmv = pd.to_numeric(r.get("total_mv"), errors="coerce")  # 单位:万元,仅用于中性化,不影响打分排序
+            recs.append({
+                "code": code, "name": name,
+                "last": np.nan, "pct_chg": np.nan, "high": np.nan, "low": np.nan,
+                "pb": pd.to_numeric(r.get("pb"), errors="coerce"),
+                "pe_dyn": pe, "turnover_d": np.nan,
+                "total_mv": tmv, "float_mv": tmv,   # 无流通市值,用总市值替代(仅中性化用,影响极小)
+            })
+        if (i + 1) % 50 == 0:
+            print("      乐咕进度 %d/%d" % (i + 1, total))
+        time.sleep(random.uniform(SLEEP_MIN, SLEEP_MAX))
+    if len(recs) < 50:
+        return None, False
+    snap = pd.DataFrame(recs).drop_duplicates("code").set_index("code")
+    print("      -> 乐咕估值覆盖 %d 只" % len(snap))
+    return snap, False
 
 # ============================ 第2步: 过滤 ============================
-def filter_pool(constituents, snap):
-    """文档过滤: 停牌 / ST / 一字涨跌停受限 / 关键数据缺失 (次新在算因子处判定)。"""
+def filter_pool(constituents, snap, has_quote=True):
+    """文档过滤: 停牌 / ST / 一字涨跌停受限 / 关键数据缺失 (次新在算因子处判定)。
+    has_quote=False(乐咕兜底快照, 无最新价列)时, 跳过停牌与一字板判定, 仅做 ST 与估值缺失过滤。"""
     print("[2/8] 过滤停牌/ST/一字涨跌停/数据缺失...")
     valid = []
     for code, name in constituents:
@@ -154,14 +189,15 @@ def filter_pool(constituents, snap):
         nm = str(row["name"])
         if "ST" in nm.upper() or "退" in nm:           # ST / 退市风险警示
             continue
-        last = pd.to_numeric(row["last"], errors="coerce")
-        if not np.isfinite(last):                       # 停牌(无最新价)
-            continue
-        hi, lo = pd.to_numeric(row["high"], errors="coerce"), pd.to_numeric(row["low"], errors="coerce")
-        # 一字涨停(无法买入)近似: 最高=最低=最新价 且 涨幅接近涨停
-        if (np.isfinite(hi) and np.isfinite(lo) and hi == lo == last
-                and pd.to_numeric(row["pct_chg"], errors="coerce") >= 9.8):
-            continue
+        if has_quote:
+            last = pd.to_numeric(row["last"], errors="coerce")
+            if not np.isfinite(last):                       # 停牌(无最新价)
+                continue
+            hi, lo = pd.to_numeric(row["high"], errors="coerce"), pd.to_numeric(row["low"], errors="coerce")
+            # 一字涨停(无法买入)近似: 最高=最低=最新价 且 涨幅接近涨停
+            if (np.isfinite(hi) and np.isfinite(lo) and hi == lo == last
+                    and pd.to_numeric(row["pct_chg"], errors="coerce") >= 9.8):
+                continue
         if not np.isfinite(pd.to_numeric(row["pb"], errors="coerce")) or \
            not np.isfinite(pd.to_numeric(row["float_mv"], errors="coerce")):
             continue
@@ -474,12 +510,14 @@ def main():
         send_wechat("[中证800选股] 运行失败: 无法获取成分股列表, 请检查 akshare 接口或重试。")
         return
 
-    snap = get_market_snapshot()
+    snap, has_quote = get_market_snapshot()
     if snap is None:
-        send_wechat("[中证800选股] 运行失败: 无法获取全市场快照(东财可能被限流), 请稍后重试或改时段。")
+        snap, has_quote = get_snapshot_by_indicator(cons)   # 东财被限流 -> 降级乐咕逐只取估值
+    if snap is None:
+        send_wechat("[中证800选股] 运行失败: 东财与乐咕两个数据源均暂时取不到估值, 可能被限流。请稍后重试, 或把运行时间改到东财低峰(北京时间早7点或晚9点后)。")
         return
 
-    pool = filter_pool(cons, snap)
+    pool = filter_pool(cons, snap, has_quote)
 
     print("[3/8] 第一段粗筛: 逐只计算轻因子(共%d只, 含随机延迟, 预计10~40分钟)..." % len(pool))
     rows = []
