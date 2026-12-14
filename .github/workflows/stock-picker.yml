@@ -1,7 +1,7 @@
 name: 中证800 行为金融学选股
 on:
   schedule:
-    - cron: '0 10 * * 1-5'   # UTC 10点 = 北京时间18:00(A股收盘后)
+    - cron: '0 13 * * 1-5'   # UTC 10点 = 北京时间18:00(A股收盘后)
   workflow_dispatch:          # 允许手动点 Run workflow
 jobs:
   pick:
